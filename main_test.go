@@ -1415,3 +1415,17 @@ func TestFileStickinessReleasesEndedSession(t *testing.T) {
 		t.Errorf("readSessionData() = %+v, want the session still open", got)
 	}
 }
+
+// Coarse file timestamps (Linux) can give both files the same one.
+func TestReadSessionDataPrefersModuleOnEqualTimestamps(t *testing.T) {
+	useSessionFiles(t)
+	os.WriteFile(moduleFilePath, []byte(`{"session_id":"s1","cwd":"/work/from-module"}`), 0644)
+	os.WriteFile(dataFilePath, []byte(`{"session_id":"s2","cwd":"/work/from-statusline"}`), 0644)
+	at := time.Now()
+	os.Chtimes(moduleFilePath, at, at)
+	os.Chtimes(dataFilePath, at, at)
+
+	if got := readSessionData(); got == nil || got.ProjectName != "from-module" {
+		t.Errorf("readSessionData() = %+v, want from-module", got)
+	}
+}

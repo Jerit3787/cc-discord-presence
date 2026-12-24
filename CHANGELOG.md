@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.11] - 2026-12-25
+
 ### Changed
 - **Merged upstream `v1.0.8`** (`tsanva/cc-discord-presence`, its 1.0.7 and
   1.0.8 releases; those numbers are unrelated to this fork's 1.0.7 and 1.0.8).
@@ -35,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its higher rate for long prompts), Fable 5.2 and Mythos; corrected Opus 4.5
   and the cache-read price of newer models; 1-hour cache writes are now charged
   at 2× input.
+- The hooks module's figures are used when its file and the statusline file
+  carry the same timestamp.
+
+### Contributors
+- **Danish Hakim** ([@Jerit3787](https://github.com/Jerit3787)) - merge of
+  upstream v1.0.8 and cost estimate fixes
+- **tsanva** ([@tsanva](https://github.com/tsanva)) - the upstream v1.0.7 and
+  v1.0.8 changes merged here
 
 ## [1.0.10] - 2026-11-02
 
@@ -238,7 +248,8 @@ Reliability fork ([Jerit3787/cc-discord-presence](https://github.com/Jerit3787/c
 - Automatic binary download on first run
 - GitHub Actions workflow for automated releases
 
-[Unreleased]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.8...HEAD
+[Unreleased]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.11...HEAD
+[1.0.11]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.10...v1.0.11
 [1.0.8]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.5...v1.0.6

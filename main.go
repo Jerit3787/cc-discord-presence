@@ -417,8 +417,9 @@ func main() {
 	watchForChanges()
 }
 
-// fileNewer reports whether path a exists and is newer than path b (or b is
-// missing). It is used to avoid preferring a stale hooks-module file over a
+// fileNewer reports whether path a exists and is at least as new as path b (or
+// b is missing). Equal times count: coarse file timestamps can give two quick
+// writes the same one, and the hooks module should then win. It is used to avoid preferring a stale hooks-module file over a
 // newer statusline file after an abnormal session exit.
 func fileNewer(a, b string) bool {
 	aInfo, err := os.Stat(a)
@@ -429,7 +430,7 @@ func fileNewer(a, b string) bool {
 	if err != nil {
 		return true
 	}
-	return aInfo.ModTime().After(bInfo.ModTime())
+	return !aInfo.ModTime().Before(bInfo.ModTime())
 }
 
 func readStatusLineData() *SessionData {
