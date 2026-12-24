@@ -649,6 +649,10 @@ func pickJSONLSession() (string, string, error) {
 	return files[0].path, files[0].projectPath, nil
 }
 
+// projectDirUnsafe matches what Claude Code replaces with "-" to name the
+// folder of a project's transcripts.
+var projectDirUnsafe = regexp.MustCompile(`[^A-Za-z0-9]`)
+
 // parseJSONLSession parses a JSONL file and extracts session data
 func parseJSONLSession(jsonlPath, _ string) *SessionData {
 	file, err := os.Open(jsonlPath)
@@ -667,6 +671,7 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		contextTokens int64
 		lastModel     string
 		projectPath   string
+		firstCwd      string
 		stretchStart  time.Time // first message of the current stretch of work
 		lastAt        time.Time
 	)
@@ -691,9 +696,16 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 					}
 					lastAt = at
 				}
-				// cwd usually appears on the first message
+				// The project is the cwd the transcript is filed under. The
+				// first one may be where the session started before it moved,
+				// and later ones subfolders.
 				if msg.Cwd != "" && projectPath == "" {
-					projectPath = msg.Cwd
+					if firstCwd == "" {
+						firstCwd = msg.Cwd
+					}
+					if projectDirUnsafe.ReplaceAllString(msg.Cwd, "-") == filepath.Base(filepath.Dir(jsonlPath)) {
+						projectPath = msg.Cwd
+					}
 				}
 				// Only assistant messages carry model + usage. Claude Code
 				// records its own notices (API errors, interruptions) as
@@ -727,6 +739,9 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		totalCost += cost
 	}
 	modelName := formatModelName(lastModel)
+	if projectPath == "" {
+		projectPath = firstCwd // no match, as with a very long, shortened name
+	}
 
 	// Displayed token count is the context size (the last request's input,
 	// cached tokens included), matching the hooks module and statusline sources.

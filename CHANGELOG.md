@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.13] - 2026-12-25
+
+### Fixed
+- A session read from its transcript is named after its project, not the folder
+  it first ran in, when it has since moved.
+
+### Contributors
+- **Danish Hakim** ([@Jerit3787](https://github.com/Jerit3787)) - project name
+  fix for moved sessions
+
 ## [1.0.12] - 2026-12-25
 
 ### Fixed
@@ -259,7 +269,8 @@ Reliability fork ([Jerit3787/cc-discord-presence](https://github.com/Jerit3787/c
 - Automatic binary download on first run
 - GitHub Actions workflow for automated releases
 
-[Unreleased]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.12...HEAD
+[Unreleased]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.13...HEAD
+[1.0.13]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.12...v1.0.13
 [1.0.12]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.11...v1.0.12
 [1.0.11]: https://github.com/Jerit3787/cc-discord-presence/compare/v1.0.10...v1.0.11
 [1.0.8]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.7...v1.0.8

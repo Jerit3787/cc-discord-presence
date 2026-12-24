@@ -1490,3 +1490,37 @@ func TestReadSessionDataAndOutdatedFiles(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code files a transcript under its project's path, with everything but
+// letters and digits turned into "-". A session can move to another project,
+// and its cwd follows it into subfolders.
+func TestParseJSONLSessionNamesTheProject(t *testing.T) {
+	line := func(cwd string) string {
+		return `{"type":"assistant","cwd":"` + cwd + `","message":{"id":"msg_1","model":"claude-opus-5-6","usage":{"input_tokens":1}}}`
+	}
+	tests := []struct {
+		name   string
+		folder string
+		cwds   []string
+		want   string
+	}{
+		{"moved from another folder", "-work-my-app", []string{"/tmp/scratch", "/work/my-app"}, "my-app"},
+		{"stepped into a subfolder", "-work-my-app", []string{"/work/my-app", "/work/my-app/docs"}, "my-app"},
+		{"path with dots and spaces", "-work-My-App-v2-0", []string{"/tmp/scratch", "/work/My App_v2.0"}, "My App_v2.0"},
+		{"no folder matches", "-shortened-name", []string{"/work/first", "/work/second"}, "first"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var lines []string
+			for _, cwd := range tt.cwds {
+				lines = append(lines, line(cwd))
+			}
+			path := filepath.Join(t.TempDir(), tt.folder, "s1.jsonl")
+			writeAged(t, path, strings.Join(lines, "\n")+"\n", 0)
+
+			if got := parseJSONLSession(path, ""); got == nil || got.ProjectName != tt.want {
+				t.Errorf("parseJSONLSession() = %+v, want project %q", got, tt.want)
+			}
+		})
+	}
+}

@@ -71,6 +71,7 @@ A hooks-module or statusline file is skipped while a session transcript (not a s
 4. **JSONL Fallback** (`~/.claude/projects/<encoded-path>/*.jsonl`)
    - Zero configuration needed
    - Parses session transcript files
+   - Names the project after the `cwd` matching the transcript's folder name (sessions move; `cwd` also follows subfolders)
    - Cost is an estimate from the `modelPricing` table in `main.go`; add new models there (unknown ones are priced at the default rate)
    - Finds most recently modified file (handles multiple instances)
    - Uses sticky selection so concurrent sessions do not flicker
