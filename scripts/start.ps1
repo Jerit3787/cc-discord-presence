@@ -1,5 +1,9 @@
-# Start Discord Rich Presence daemon (Windows)
-# WARNING: Windows support is untested. Please report issues on GitHub.
+# Start Discord Rich Presence daemon (Windows), by hand
+#
+# The plugin hooks don't run this script: they run start.sh, through Git
+# Bash on Windows, which also tracks sessions. Run this one where Git Bash
+# isn't available. It starts the daemon if it isn't running; the daemon
+# exits by itself once Claude Code is no longer running.
 
 $ErrorActionPreference = "Stop"
 
@@ -8,61 +12,12 @@ $ClaudeDir = Join-Path $env:USERPROFILE ".claude"
 $BinDir = Join-Path $ClaudeDir "bin"
 $PidFile = Join-Path $ClaudeDir "discord-presence.pid"
 $LogFile = Join-Path $ClaudeDir "discord-presence.log"
-$RefcountFile = Join-Path $ClaudeDir "discord-presence.refcount"
 $Repo = "Jerit3787/cc-discord-presence"
 $Version = "v1.0.10"
 
 # Ensure directories exist
 New-Item -ItemType Directory -Path $ClaudeDir -Force | Out-Null
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-
-# Serialize startup so two sessions cannot launch duplicate daemons. A stale
-# lock older than five minutes is ignored and removed.
-$StartLockFile = Join-Path $ClaudeDir "discord-presence.lock"
-$script:StartLock = $null
-for ($i = 0; $i -lt 300 -and $script:StartLock -eq $null; $i++) {
-    try {
-        $script:StartLock = [System.IO.File]::Open($StartLockFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-    } catch {
-        $LockItem = Get-Item $StartLockFile -ErrorAction SilentlyContinue
-        if ($LockItem -and ((Get-Date) - $LockItem.LastWriteTime).TotalMinutes -gt 5) {
-            Remove-Item $StartLockFile -Force -ErrorAction SilentlyContinue
-            continue
-        }
-        Start-Sleep -Milliseconds 200
-    }
-}
-if ($script:StartLock -eq $null) {
-    Write-Warning "Another start is in progress; continuing without the lock."
-}
-function Release-StartLock {
-    if ($script:StartLock -ne $null) {
-        $script:StartLock.Close()
-        Remove-Item $StartLockFile -Force -ErrorAction SilentlyContinue
-        $script:StartLock = $null
-    }
-}
-
-# Session tracking: Use refcount (PID-based tracking is unreliable on Windows).
-# Serialize the read-modify-write so concurrent starts do not lose updates.
-$RefcountMutex = New-Object System.Threading.Mutex($false, "Local\cc-discord-presence-refcount")
-try {
-    $RefcountLocked = $RefcountMutex.WaitOne(10000)
-} catch [System.Threading.AbandonedMutexException] {
-    $RefcountLocked = $true
-}
-try {
-    $CurrentCount = 0
-    if (Test-Path $RefcountFile) {
-        $RawCount = [string](Get-Content $RefcountFile -Raw)
-        [int]::TryParse($RawCount.Trim(), [ref]$CurrentCount) | Out-Null
-    }
-    $ActiveSessions = $CurrentCount + 1
-    $ActiveSessions | Out-File -FilePath $RefcountFile -Encoding ASCII -NoNewline
-} finally {
-    if ($RefcountLocked) { $RefcountMutex.ReleaseMutex() }
-    $RefcountMutex.Dispose()
-}
 
 $BinaryName = "cc-discord-presence-windows-amd64.exe"
 $Binary = Join-Path $BinDir $BinaryName
@@ -80,8 +35,7 @@ if (Test-Path $PidFile) {
         $Process = Get-Process -Id $OldPid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "cc-discord-presence*" }
         if ($Process) {
             if ($InstalledVersion -eq $Version) {
-                Write-Host "Discord Rich Presence already running (PID: $OldPid, sessions: $ActiveSessions)"
-                Release-StartLock
+                Write-Host "Discord Rich Presence already running (PID: $OldPid)"
                 exit 0
             }
             Write-Host "Updating the running daemon to $Version..."
@@ -110,7 +64,6 @@ if (-not (Test-Path $Binary) -or $InstalledVersion -ne $Version) {
         Remove-Item -Path $TmpBinary -ErrorAction SilentlyContinue
         if (-not (Test-Path $Binary)) {
             Write-Error "Failed to download binary: $_"
-            Release-StartLock
             exit 1
         }
         Write-Warning "Download failed; using the existing binary: $_"
@@ -130,15 +83,11 @@ if (-not (Test-Path $Binary) -or $InstalledVersion -ne $Version) {
 
 if (-not (Test-Path $Binary)) {
     Write-Error "Error: Binary not found at $Binary"
-    Release-StartLock
     exit 1
 }
 
-# Start the daemon in background. CCDP_MANAGED lets it clear the presence and
-# exit after the last session ends; manually started daemons stay running.
-$env:CCDP_MANAGED = "1"
+# Start the daemon in background
 $Process = Start-Process -FilePath $Binary -NoNewWindow -PassThru -RedirectStandardOutput $LogFile -RedirectStandardError "$LogFile.err"
 $Process.Id | Out-File -FilePath $PidFile -Encoding ASCII
 
-Release-StartLock
-Write-Host "Discord Rich Presence started (PID: $($Process.Id), sessions: $ActiveSessions)"
+Write-Host "Discord Rich Presence started (PID: $($Process.Id))"

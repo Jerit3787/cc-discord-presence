@@ -23,7 +23,7 @@ Show your Claude Code session on Discord! Display your current project, git bran
 
 > **Note**: macOS Intel and Linux should work but haven't been verified. Please [report problems](https://github.com/Jerit3787/cc-discord-presence/issues).
 >
-> **Windows users**: Requires [Git Bash](https://git-scm.com/downloads) (included with Git for Windows) for automatic plugin hooks. Alternatively, run the PowerShell scripts manually (`scripts/start.ps1` and `scripts/stop.ps1`). WSL won't work as Discord runs on the Windows host.
+> **Windows users**: Requires [Git Bash](https://git-scm.com/downloads) (included with Git for Windows) for automatic plugin hooks. Alternatively, run `scripts/start.ps1` by hand: the daemon exits by itself after Claude Code quits, and `scripts/stop.ps1` stops it sooner. WSL won't work as Discord runs on the Windows host.
 
 ## Features
 
@@ -32,7 +32,7 @@ Show your Claude Code session on Discord! Display your current project, git bran
 - **Git Branch** - Shows your current git branch
 - **Model Name** - Shows which Claude model you're using (derived from the model ID, e.g. "Sonnet 5")
 - **Context Size** - Tokens in Claude's context window right now (cached tokens included)
-- **Total Cost** - Real-time cost tracking for your session
+- **Total Cost** - Claude Code's own figure (from the hooks module or the statusline), or an estimate from session files
 - **Cloud Sessions** - Detects Claude Code cloud sessions from the Claude desktop app
 
 ## Installation
@@ -86,7 +86,7 @@ On Claude Code versions without hooks modules, you can configure the statusline 
 
 ### 3. JSONL Fallback
 
-As a last resort, the app parses Claude Code's session files from `~/.claude/projects/`. Cost is estimated from the model pricing table.
+As a last resort, the app parses Claude Code's session files from `~/.claude/projects/`. They don't record a cost, so it is estimated from API list prices (see [Token Pricing](#token-pricing)).
 
 ### 4. Cloud Sessions (Claude Desktop App)
 
@@ -105,10 +105,10 @@ than your local session; new local activity takes the presence back.
 > with any local Claude Code session; if you only use cloud sessions, start it
 > manually (`./cc-discord-presence`).
 
-A daemon started by the plugin clears the Discord presence and exits after 30
-seconds without a live local Claude Code session or an active cloud session, so
-an abnormal app close does not leave stale presence behind. A manually started
-daemon (`./cc-discord-presence`) stays running until you stop it with Ctrl+C.
+The daemon clears the Discord presence and exits 30 seconds after the last
+Claude Code process is gone and no cloud session is active, so an abnormal app
+close does not leave stale presence behind. A session with no activity for 15
+minutes shows as "Idling in" while Claude Code is still open.
 
 <a name="statusline-setup"></a>
 #### Statusline Setup (Optional)

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,13 +34,15 @@ const (
 	// between projects when several Claude Code sessions run at once.
 	StickyQuietPeriod = 75 * time.Second
 
-	// ReconnectInterval is how long to wait between attempts to (re)connect to
-	// Discord when it is not reachable.
-	ReconnectInterval = 15 * time.Second
+	// IdleTimeout is how long a session can go without activity before the
+	// card shows it as idle, or clears if Claude Code isn't running. It
+	// outlasts the longest single tool call (Claude Code caps a Bash command
+	// at 10 minutes), so a long build or test run still shows as working.
+	IdleTimeout = 15 * time.Minute
 
-	// PresenceHeartbeatInterval re-sends an unchanged activity periodically so
-	// a Discord restart cannot leave the presence blank until the text changes.
-	PresenceHeartbeatInterval = 30 * time.Second
+	// ExitGrace is how long the daemon outlives the last Claude Code process,
+	// for a terminal closed without its SessionEnd hook.
+	ExitGrace = 30 * time.Second
 )
 
 // modelPricing is first-party Claude API list pricing in USD per million tokens
@@ -70,26 +74,65 @@ var modelPricing = map[string]struct{ Input, Output float64 }{
 // rates are the least-surprising middle ground for an unrecognized model.
 var defaultPricing = struct{ Input, Output float64 }{3.0, 15.0}
 
-// modelDisplayNames overrides the tier heuristic for specific normalized IDs.
-var modelDisplayNames = map[string]string{
-	"claude-sonnet-4": "Sonnet 4",
-}
-
 // modelIDQualifierPattern matches a trailing context qualifier, e.g. "[1m]".
 var modelIDQualifierPattern = regexp.MustCompile(`\[[^\]]*\]$`)
 
 // modelIDDatePattern matches a trailing 8-digit snapshot date, e.g. "-20241022".
 var modelIDDatePattern = regexp.MustCompile(`-\d{8}$`)
 
-// modelTierPattern extracts "<tier> <major>[.<minor>]" from a model ID,
-// e.g. "claude-sonnet-4-5-20241022" -> sonnet, 4, 5.
-var modelTierPattern = regexp.MustCompile(`claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?`)
+var (
+	// claude-opus-4-5-20251101, claude-opus-5-5, claude-sonnet-4-20250514
+	modelIDPattern = regexp.MustCompile(`^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$`)
+	// claude-3-5-haiku-20241022
+	oldModelIDPattern = regexp.MustCompile(`^claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?:-\d{8})?$`)
+	// Bedrock's version suffix: us.anthropic.claude-sonnet-4-5-20250929-v1:0
+	bedrockSuffix = regexp.MustCompile(`-v\d+(:\d+)?$`)
+)
 
-// normalizeModelID strips a trailing context qualifier and -YYYYMMDD snapshot
-// date, e.g. "claude-opus-4-8[1m]" -> "claude-opus-4-8".
+// parseModelID reads the family and version from a model ID, including the
+// Bedrock and Vertex AI forms.
+func parseModelID(id string) (family string, major, minor int, ok bool) {
+	if i := strings.Index(id, "claude-"); i > 0 {
+		id = id[i:] // us.anthropic.claude-…
+	}
+	id, _, _ = strings.Cut(id, "@") // claude-opus-4-5@20251101
+	id = bedrockSuffix.ReplaceAllString(id, "")
+
+	var majorStr, minorStr string
+	if m := modelIDPattern.FindStringSubmatch(id); m != nil {
+		family, majorStr, minorStr = m[1], m[2], m[3]
+	} else if m := oldModelIDPattern.FindStringSubmatch(id); m != nil {
+		family, majorStr, minorStr = m[3], m[1], m[2]
+	} else {
+		return "", 0, 0, false
+	}
+	major, _ = strconv.Atoi(majorStr)
+	minor, _ = strconv.Atoi(minorStr)
+	return family, major, minor, true
+}
+
+// normalizeModelID reduces a model ID, in any of the forms parseModelID
+// reads, to its price table key: "claude-<family>-<major>[-<minor>]". Other
+// IDs lose only a context qualifier and snapshot date.
 func normalizeModelID(modelID string) string {
 	modelID = modelIDQualifierPattern.ReplaceAllString(modelID, "")
-	return modelIDDatePattern.ReplaceAllString(modelID, "")
+	family, major, minor, ok := parseModelID(modelID)
+	if !ok {
+		return modelIDDatePattern.ReplaceAllString(modelID, "")
+	}
+	key := "claude-" + family + "-" + strconv.Itoa(major)
+	if minor > 0 {
+		key += "-" + strconv.Itoa(minor)
+	}
+	return key
+}
+
+func displayName(family string, major, minor int) string {
+	name := strings.ToUpper(family[:1]) + family[1:] + " " + strconv.Itoa(major)
+	if minor > 0 {
+		name += "." + strconv.Itoa(minor)
+	}
+	return name
 }
 
 // StatusLineData matches Claude Code's statusline JSON structure. The hooks
@@ -124,7 +167,12 @@ type SessionData struct {
 	ModelName   string
 	TotalTokens int64
 	TotalCost   float64
+	CostKnown   bool // false leaves the cost off the card
 	StartTime   time.Time
+	// LastActivity is when the session's data last changed: Claude Code
+	// writes it on every prompt, tool call and response. Zero if unknown.
+	LastActivity time.Time
+	Idle         bool
 
 	// IsCloud marks a Claude Code cloud session. Cloud transcripts and token
 	// counts live on Anthropic's infrastructure, so only locally recorded
@@ -136,6 +184,14 @@ type SessionData struct {
 	sessionID string
 }
 
+// Usage is the usage block of one API response, as Claude Code records it.
+type Usage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+}
+
 // JSONLMessage represents a message entry in JSONL files
 type JSONLMessage struct {
 	Type      string `json:"type"`
@@ -143,12 +199,7 @@ type JSONLMessage struct {
 	Cwd       string `json:"cwd"`
 	Message   struct {
 		Model string `json:"model"`
-		Usage struct {
-			InputTokens         int64 `json:"input_tokens"`
-			OutputTokens        int64 `json:"output_tokens"`
-			CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-			CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
-		} `json:"usage"`
+		Usage Usage  `json:"usage"`
 	} `json:"message"`
 }
 
@@ -157,12 +208,12 @@ var (
 	projectsDir      string
 	dataFilePath     string
 	moduleFilePath   string
+	endedDir         string // sessions stop.sh saw end, one empty file per session id
 	sessionStartTime = time.Now()
 	discordClient    *discord.Client
 	currentSource    string
 	nudgeShown       bool
 	lastPresence     string
-	lastPresenceAt   time.Time
 
 	// cloudSessionsSource is a variable so tests can make cloud detection
 	// deterministic. The cached reader is used in production.
@@ -207,6 +258,13 @@ type fileSessionCache struct {
 
 var fileSession fileSessionCache
 
+// sessionEnded reports whether stop.sh saw the session end after it was last
+// active (a resumed session is active again).
+func sessionEnded(sessionID string, lastActive time.Time) bool {
+	ended, err := os.Stat(filepath.Join(endedDir, sessionID))
+	return err == nil && !lastActive.After(ended.ModTime())
+}
+
 // applyFileStickiness returns the file-backed session to display. It updates
 // the cache when the same session is seen again and holds the previous session
 // until it has been quiet for StickyQuietPeriod.
@@ -225,11 +283,17 @@ func applyFileStickiness(candidate *SessionData, source string) (*SessionData, s
 	}
 
 	if shownKey == "file:"+fileSession.id && fileSession.data != nil &&
+		!sessionEnded(fileSession.id, fileSession.data.LastActivity) &&
 		time.Since(fileSession.lastSeen) < StickyQuietPeriod {
 		return fileSession.data, fileSession.source
 	}
 
-	candidate.StartTime = markShown("file:" + candidate.sessionID)
+	// The file says how long the session has run; failing that, count from
+	// when it took the presence.
+	takeover := markShown("file:" + candidate.sessionID)
+	if candidate.StartTime.IsZero() {
+		candidate.StartTime = takeover
+	}
 	fileSession = fileSessionCache{
 		data:     candidate,
 		id:       candidate.sessionID,
@@ -249,19 +313,62 @@ func init() {
 	projectsDir = filepath.Join(claudeDir, "projects")
 	dataFilePath = filepath.Join(claudeDir, "discord-presence-data.json")
 	moduleFilePath = filepath.Join(claudeDir, "discord-presence-module.json")
+	endedDir = filepath.Join(claudeDir, "discord-presence-ended")
+}
+
+// setupLog sends all output to the file named by "--log <path>". The Windows
+// start script passes it because it can't redirect the daemon itself:
+// Start-Process redirection makes the daemon inherit the hook's output pipe,
+// and Claude Code then waits on the hook until it times out.
+func setupLog(args []string) error {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--log" {
+			f, err := os.OpenFile(args[i+1], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if err != nil {
+				return err
+			}
+			os.Stdout, os.Stderr = f, f
+			return redirectStderr(f) // for a crash's panic message
+		}
+	}
+	return nil
+}
+
+// leaveStartDirectory moves the daemon out of the directory it was started
+// in: the SessionStart hook's, which is the project's. A process's working
+// directory keeps its volume busy, and the daemon may outlive the session by
+// ExitGrace or run for other sessions, so a project on an external drive
+// couldn't be ejected after quitting Claude Code. Paths the daemon uses are
+// absolute, and --log is opened before this.
+func leaveStartDirectory() {
+	for _, dir := range []string{claudeDir, filepath.Dir(claudeDir)} {
+		if os.Chdir(dir) == nil {
+			return
+		}
+	}
 }
 
 func main() {
+	if err := setupLog(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "Error setting up the log file: %v\n", err)
+	}
+	leaveStartDirectory()
+
 	fmt.Println(`
 ╔═══════════════════════════════════════════════════════════╗
 ║     Clawd Code - Discord Rich Presence                    ║
 ║     Show your Claude Code session on Discord!             ║
 ╚═══════════════════════════════════════════════════════════╝`)
 
+	// Connect to Discord, now or whenever it starts, and again after it
+	// restarts
+	fmt.Println("🔗 Connecting to Discord...")
 	discordClient = discord.NewClient(ClientID)
+	discordClient.KeepConnected(PollInterval, func(format string, args ...any) {
+		fmt.Printf(format+"\n", args...)
+	})
 
-	// Setup graceful shutdown. The client is created first so the signal
-	// handler never races with assigning it.
+	// Setup graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
@@ -272,26 +379,8 @@ func main() {
 		os.Exit(0)
 	}()
 
-	// Connect to Discord, retrying until it is reachable. Claude Code is often
-	// launched before Discord; exiting here would leave the presence dead for
-	// the rest of the session. Keep checking session liveness while waiting so
-	// a daemon started with no session does not linger forever.
-	fmt.Println("🔗 Connecting to Discord...")
-	var noSessionsSince time.Time
-	for attempt := 1; ; attempt++ {
-		if err := discordClient.Connect(); err == nil {
-			break
-		} else if attempt == 1 {
-			fmt.Fprintf(os.Stderr, "⏳ Discord not reachable (%v); retrying every %s...\n", err, ReconnectInterval)
-		}
-		shutdownIfIdle(&noSessionsSince)
-		time.Sleep(ReconnectInterval)
-	}
-	fmt.Println("✓ Discord RPC connected!")
-
 	// Try initial read and show data source
-	if session := readSessionData(); session != nil {
-		updatePresence(session)
+	if session := refreshPresence(); session != nil {
 		fmt.Printf("✓ Found active session: %s (using %s)\n", session.ProjectName, currentSource)
 	} else {
 		fmt.Println("⏳ Waiting for Claude Code session...")
@@ -334,6 +423,11 @@ func readPresenceFile(path string) *SessionData {
 		return nil
 	}
 
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+
 	var statusLine StatusLineData
 	if err := json.Unmarshal(data, &statusLine); err != nil {
 		return nil
@@ -358,6 +452,12 @@ func readPresenceFile(path string) *SessionData {
 		modelName = formatModelName(statusLine.Model.ID)
 	}
 
+	// The file records how long the session had run when it was written
+	var startTime time.Time
+	if ms := statusLine.Cost.TotalDurationMS; ms > 0 {
+		startTime = info.ModTime().Add(-time.Duration(ms) * time.Millisecond).Truncate(time.Second)
+	}
+
 	return &SessionData{
 		ProjectName: projectName,
 		ProjectPath: projectPath,
@@ -366,7 +466,11 @@ func readPresenceFile(path string) *SessionData {
 		// Context size: the last request's input, cached tokens included.
 		TotalTokens: statusLine.ContextWindow.TotalInputTokens,
 		TotalCost:   statusLine.Cost.TotalCostUSD,
+		CostKnown:   true, // Claude Code's own figure
+		StartTime:   startTime,
 		sessionID:   statusLine.SessionID,
+
+		LastActivity: info.ModTime(),
 	}
 }
 
@@ -432,6 +536,15 @@ func listJSONLSessions() ([]jsonlSession, error) {
 		parts := strings.SplitN(relPath, string(filepath.Separator), 2)
 		if len(parts) < 1 {
 			return nil
+		}
+
+		// Skip sessions stop.sh saw end, unless resumed since. The session id
+		// is the transcript's name, or the folder of its subagent transcripts.
+		if len(parts) == 2 {
+			sessionID, _, _ := strings.Cut(parts[1], string(filepath.Separator))
+			if sessionEnded(strings.TrimSuffix(sessionID, ".jsonl"), info.ModTime()) {
+				return nil
+			}
 		}
 
 		// Decode the project path
@@ -517,17 +630,22 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		return nil
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil
+	}
 
 	type modelUsage struct {
 		input, output, cacheRead, cacheCreation int64
 	}
 
 	var (
-		usageByModel   = make(map[string]*modelUsage)
-		contextTokens  int64
-		lastModel      string
-		projectPath    string
-		firstTimestamp string
+		usageByModel  = make(map[string]*modelUsage)
+		contextTokens int64
+		lastModel     string
+		projectPath   string
+		stretchStart  time.Time // first message of the current stretch of work
+		lastAt        time.Time
 	)
 
 	// A transcript line can be many MB (pasted images, large file reads / diffs).
@@ -541,15 +659,23 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		if len(line) > 0 {
 			var msg JSONLMessage
 			if json.Unmarshal(line, &msg) == nil {
-				if firstTimestamp == "" && msg.Timestamp != "" {
-					firstTimestamp = msg.Timestamp
+				// The timer counts from the start of the current stretch of
+				// work: a gap longer than IdleTimeout (a session resumed
+				// later) starts anew.
+				if at, err := time.Parse(time.RFC3339Nano, msg.Timestamp); err == nil {
+					if stretchStart.IsZero() || at.Sub(lastAt) > IdleTimeout {
+						stretchStart = at
+					}
+					lastAt = at
 				}
 				// cwd usually appears on the first message
 				if msg.Cwd != "" && projectPath == "" {
 					projectPath = msg.Cwd
 				}
-				// Only assistant messages carry model + usage
-				if msg.Type == "assistant" && msg.Message.Model != "" {
+				// Only assistant messages carry model + usage. Claude Code
+				// records its own notices (API errors, interruptions) as
+				// assistant messages from model "<synthetic>".
+				if msg.Type == "assistant" && msg.Message.Model != "" && !strings.HasPrefix(msg.Message.Model, "<") {
 					lastModel = msg.Message.Model
 					usage := msg.Message.Usage
 					modelUse := usageByModel[lastModel]
@@ -559,10 +685,10 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 					}
 					modelUse.input += usage.InputTokens
 					modelUse.output += usage.OutputTokens
-					modelUse.cacheRead += usage.CacheReadTokens
-					modelUse.cacheCreation += usage.CacheCreationTokens
+					modelUse.cacheRead += usage.CacheReadInputTokens
+					modelUse.cacheCreation += usage.CacheCreationInputTokens
 					// Context size: the latest request's input, cached tokens included.
-					contextTokens = usage.InputTokens + usage.CacheCreationTokens + usage.CacheReadTokens
+					contextTokens = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
 				}
 			}
 		}
@@ -592,15 +718,8 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		projectName = "Unknown Project"
 	}
 
-	// Elapsed time: prefer the real session start (first transcript timestamp).
-	// A zero StartTime tells the caller to substitute the presence-takeover time.
-	var startTime time.Time
-	if firstTimestamp != "" {
-		if t, err := time.Parse(time.RFC3339, firstTimestamp); err == nil {
-			startTime = t
-		}
-	}
-
+	// A zero StartTime (no timestamps) tells the caller to substitute the
+	// presence-takeover time.
 	return &SessionData{
 		ProjectName: projectName,
 		ProjectPath: projectPath,
@@ -608,7 +727,10 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		ModelName:   modelName,
 		TotalTokens: displayTokens,
 		TotalCost:   totalCost,
-		StartTime:   startTime,
+		CostKnown:   true, // estimated from the price table
+		StartTime:   stretchStart,
+
+		LastActivity: info.ModTime(),
 	}
 }
 
@@ -639,32 +761,17 @@ func calculateCost(modelID string, inputTokens, outputTokens, cacheReadTokens, c
 // formatModelName converts a model ID to a display name, e.g.
 // "claude-sonnet-4-5-20241022" -> "Sonnet 4.5", "claude-opus-5" -> "Opus 5".
 func formatModelName(modelID string) string {
-	normalized := normalizeModelID(modelID)
-	if name, ok := modelDisplayNames[normalized]; ok {
-		return name
-	}
-
-	if m := modelTierPattern.FindStringSubmatch(normalized); m != nil {
-		tier := strings.ToUpper(m[1][:1]) + m[1][1:]
-		version := m[2]
-		if m[3] != "" {
-			version += "." + m[3]
-		}
-		return tier + " " + version
+	modelID = modelIDQualifierPattern.ReplaceAllString(modelID, "")
+	if family, major, minor, ok := parseModelID(modelID); ok {
+		return displayName(family, major, minor)
 	}
 
 	// Last-resort tier-only fallback.
-	switch {
-	case strings.Contains(normalized, "opus"):
-		return "Opus"
-	case strings.Contains(normalized, "sonnet"):
-		return "Sonnet"
-	case strings.Contains(normalized, "haiku"):
-		return "Haiku"
-	case strings.Contains(normalized, "fable"):
-		return "Fable"
+	for _, tier := range []string{"Opus", "Sonnet", "Haiku", "Fable"} {
+		if strings.Contains(modelID, strings.ToLower(tier)) {
+			return tier
+		}
 	}
-
 	return "Claude"
 }
 
@@ -803,10 +910,12 @@ func formatPresenceState(session *SessionData) string {
 		}
 		return fmt.Sprintf("%s | cloud", session.ModelName)
 	}
-	return fmt.Sprintf("%s | %s tokens | $%.4f",
-		session.ModelName,
-		formatNumber(session.TotalTokens),
-		session.TotalCost)
+	// model | context size | cost (left out rather than guessed)
+	state := fmt.Sprintf("%s | %s tokens", session.ModelName, formatNumber(session.TotalTokens))
+	if session.CostKnown {
+		state += fmt.Sprintf(" | $%.4f", session.TotalCost)
+	}
+	return state
 }
 
 // setSource logs when the data source changes after startup.
@@ -819,19 +928,94 @@ func setSource(source string) {
 
 // presenceText builds the two activity lines Discord shows.
 func presenceText(session *SessionData) (details, state string) {
-	details = fmt.Sprintf("Working on: %s", session.ProjectName)
-	if session.GitBranch != "" {
-		details = fmt.Sprintf("Working on: %s (%s)", session.ProjectName, session.GitBranch)
+	verb := "Working on"
+	if session.Idle {
+		verb = "Idling in"
 	}
-	state = formatPresenceState(session)
-	return details, state
+	details = fmt.Sprintf("%s: %s", verb, session.ProjectName)
+	if session.GitBranch != "" {
+		details = fmt.Sprintf("%s: %s (%s)", verb, session.ProjectName, session.GitBranch)
+	}
+	return details, formatPresenceState(session)
 }
 
-// shouldSendPresence reports whether the presence should be pushed. Unchanged
-// text is sent again periodically as a heartbeat so a Discord restart is
-// detected and the presence is restored.
-func shouldSendPresence(key, lastKey string, lastSentAt, now time.Time) bool {
-	return key != lastKey || lastSentAt.IsZero() || now.Sub(lastSentAt) >= PresenceHeartbeatInterval
+// refreshPresence shows the current session on Discord, or empties the card
+// when there is none. It returns the session shown.
+func refreshPresence() *SessionData {
+	session := readSessionData()
+	if session == nil {
+		clearPresence()
+		return nil
+	}
+	if sessionIsIdle(session, time.Now()) {
+		// While Claude Code is open in some terminal the card stays, marked
+		// idle; otherwise the session crashed or closed without its hook.
+		if len(claudeCodeProcesses()) == 0 {
+			clearPresence()
+			return nil
+		}
+		session.Idle = true
+	}
+	updatePresence(session)
+	return session
+}
+
+// sessionIsIdle decides when nobody is working in the session any more:
+// left open but unused, crashed, or closed without its SessionEnd hook.
+func sessionIsIdle(session *SessionData, now time.Time) bool {
+	if session.LastActivity.IsZero() {
+		return false // unknown: don't hide an otherwise valid session
+	}
+	return now.Sub(session.LastActivity) > IdleTimeout
+}
+
+var (
+	claudeCodeProcesses = listClaudeCode
+	sawClaudeCode       bool
+	lastSawClaudeCode   time.Time
+)
+
+// claudeCodeGone reports when Claude Code has been closed everywhere, with no
+// cloud session active, for ExitGrace. Where neither was ever found (the
+// process named differently than expected), it never reports gone; the
+// SessionEnd hook stops the daemon there.
+func claudeCodeGone(now time.Time) bool {
+	if len(claudeCodeProcesses()) > 0 {
+		sawClaudeCode, lastSawClaudeCode = true, now
+		return false
+	}
+	// A cloud session runs no local claude process.
+	if active, known := cloudSessionState(); active || !known {
+		sawClaudeCode = sawClaudeCode || active
+		lastSawClaudeCode = now
+		return false
+	}
+	return sawClaudeCode && now.Sub(lastSawClaudeCode) > ExitGrace
+}
+
+// exitIfClaudeCodeGone stops the daemon once Claude Code is closed
+// everywhere, emptying the card first.
+func exitIfClaudeCodeGone() {
+	if !claudeCodeGone(time.Now()) {
+		return
+	}
+	fmt.Println("⏹ Claude Code is no longer running, exiting")
+	clearPresence()
+	removePIDFileIfOurs()
+	discordClient.Close()
+	os.Exit(0)
+}
+
+func clearPresence() {
+	if lastPresence == "" {
+		return
+	}
+	if err := discordClient.ClearActivity(); err != nil && !errors.Is(err, discord.ErrNotConnected) {
+		fmt.Fprintf(os.Stderr, "Error clearing presence: %v\n", err)
+		return
+	}
+	// Cleared, or nothing to restore once Discord is back
+	lastPresence = ""
 }
 
 func updatePresence(session *SessionData) {
@@ -839,37 +1023,23 @@ func updatePresence(session *SessionData) {
 
 	// The data files change often (the hooks module writes after every tool
 	// call) and the poll runs every few seconds; only send what Discord
-	// would show differently, with a periodic heartbeat.
+	// would show differently.
 	key := details + "\n" + state + "\n" + session.StartTime.String()
-	now := time.Now()
-	if !shouldSendPresence(key, lastPresence, lastPresenceAt, now) {
+	if key == lastPresence {
 		return
 	}
 
-	activity := discord.Activity{
+	if err := discordClient.SetActivity(discord.Activity{
 		Details:   details,
 		State:     state,
 		LargeText: "Clawd Code - Discord Rich Presence for Claude Code",
 		StartTime: &session.StartTime,
+	}); err != nil && !errors.Is(err, discord.ErrNotConnected) {
+		fmt.Fprintf(os.Stderr, "Error updating presence: %v\n", err)
+		return
 	}
-
-	if err := discordClient.SetActivity(activity); err != nil {
-		// The IPC pipe breaks when Discord is quit or restarted. Try to
-		// reconnect once and resend, rather than going silent until the next
-		// Claude Code session starts.
-		fmt.Fprintf(os.Stderr, "Presence update failed (%v); reconnecting to Discord...\n", err)
-		if rerr := discordClient.Reconnect(); rerr != nil {
-			fmt.Fprintf(os.Stderr, "Reconnect failed: %v\n", rerr)
-			return
-		}
-		fmt.Println("✓ Reconnected to Discord")
-		if err := discordClient.SetActivity(activity); err != nil {
-			fmt.Fprintf(os.Stderr, "Error updating presence after reconnect: %v\n", err)
-			return
-		}
-	}
+	// Sent, or kept by the client until Discord is back
 	lastPresence = key
-	lastPresenceAt = now
 }
 
 func formatNumber(n int64) string {
@@ -901,8 +1071,6 @@ func watchForChanges() {
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
 
-	var noSessionsSince time.Time
-
 	for {
 		select {
 		case event, ok := <-watcher.Events:
@@ -911,9 +1079,7 @@ func watchForChanges() {
 			}
 			// Respond to module and statusline data file changes
 			if name := filepath.Base(event.Name); name == filepath.Base(moduleFilePath) || name == filepath.Base(dataFilePath) {
-				if session := readSessionData(); session != nil {
-					updatePresence(session)
-				}
+				refreshPresence()
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -921,12 +1087,9 @@ func watchForChanges() {
 			}
 			fmt.Fprintf(os.Stderr, "Watcher error: %v\n", err)
 		case <-ticker.C:
-			// Poll reads from the hooks module, statusline, cloud sessions,
-			// or JSONL fallback.
-			if session := readSessionData(); session != nil {
-				updatePresence(session)
-			}
-			shutdownIfIdle(&noSessionsSince)
+			exitIfClaudeCodeGone()
+			// Poll reads from either statusline or JSONL fallback
+			refreshPresence()
 		}
 	}
 }
@@ -935,11 +1098,8 @@ func pollForChanges() {
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
 
-	var noSessionsSince time.Time
 	for range ticker.C {
-		if session := readSessionData(); session != nil {
-			updatePresence(session)
-		}
-		shutdownIfIdle(&noSessionsSince)
+		exitIfClaudeCodeGone()
+		refreshPresence()
 	}
 }

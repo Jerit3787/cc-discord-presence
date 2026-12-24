@@ -2,9 +2,13 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/tsanva/cc-discord-presence/discord"
 )
 
 // TestCalculateCost tests the cost calculation logic
@@ -96,79 +100,6 @@ func TestCalculateCost(t *testing.T) {
 			// Use approximate comparison for floating point
 			if diff := got - tt.wantCost; diff > 0.0001 || diff < -0.0001 {
 				t.Errorf("calculateCost(%q, %d, %d, %d, %d) = %v, want %v", tt.modelID, tt.inputTokens, tt.outputTokens, tt.cacheRead, tt.cacheCreation, got, tt.wantCost)
-			}
-		})
-	}
-}
-
-// TestFormatModelName tests the model name formatting logic
-func TestFormatModelName(t *testing.T) {
-	tests := []struct {
-		name    string
-		modelID string
-		want    string
-	}{
-		{
-			name:    "Known model - Opus 4.5",
-			modelID: "claude-opus-4-5-20251101",
-			want:    "Opus 4.5",
-		},
-		{
-			name:    "Known model - Sonnet 4.5",
-			modelID: "claude-sonnet-4-5-20241022",
-			want:    "Sonnet 4.5",
-		},
-		{
-			name:    "Known model - Sonnet 4",
-			modelID: "claude-sonnet-4-20250514",
-			want:    "Sonnet 4",
-		},
-		{
-			name:    "Known model - Haiku 4.5",
-			modelID: "claude-haiku-4-5-20241022",
-			want:    "Haiku 4.5",
-		},
-		{
-			name:    "Newer model - version derived from ID",
-			modelID: "claude-opus-5-20260101",
-			want:    "Opus 5",
-		},
-		{
-			name:    "Qualified 1M-context model ID",
-			modelID: "claude-opus-4-8[1m]",
-			want:    "Opus 4.8",
-		},
-		{
-			name:    "Newer model - unversioned ID",
-			modelID: "claude-sonnet-5",
-			want:    "Sonnet 5",
-		},
-		{
-			name:    "Newer haiku model",
-			modelID: "claude-haiku-5-20260101",
-			want:    "Haiku 5",
-		},
-		{
-			name:    "Tier only, no parseable version",
-			modelID: "claude-opus",
-			want:    "Opus",
-		},
-		{
-			name:    "Completely unknown model - defaults to Claude",
-			modelID: "some-unknown-model",
-			want:    "Claude",
-		},
-		{
-			name:    "Empty model ID",
-			modelID: "",
-			want:    "Claude",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := formatModelName(tt.modelID); got != tt.want {
-				t.Errorf("formatModelName(%q) = %q, want %q", tt.modelID, got, tt.want)
 			}
 		})
 	}
@@ -736,13 +667,6 @@ func TestModelPricingConsistency(t *testing.T) {
 			t.Errorf("priced model %q resolves to generic display name", modelID)
 		}
 	}
-
-	// Display-name overrides must also have pricing.
-	for modelID := range modelDisplayNames {
-		if _, ok := modelPricing[modelID]; !ok {
-			t.Errorf("Model %q has display name override but no pricing", modelID)
-		}
-	}
 }
 
 // TestReadSessionDataPriority tests that the hooks module's file wins over the
@@ -993,23 +917,6 @@ func TestReadSessionDataSkipsUnusableJSONL(t *testing.T) {
 	}
 }
 
-func TestShouldSendPresence(t *testing.T) {
-	now := time.Now()
-
-	if !shouldSendPresence("new", "old", now.Add(-time.Second), now) {
-		t.Error("changed presence should be sent")
-	}
-	if shouldSendPresence("same", "same", now.Add(-time.Second), now) {
-		t.Error("unchanged presence was sent before the heartbeat interval")
-	}
-	if !shouldSendPresence("same", "same", now.Add(-PresenceHeartbeatInterval), now) {
-		t.Error("unchanged presence should be re-sent at the heartbeat interval")
-	}
-	if !shouldSendPresence("same", "same", time.Time{}, now) {
-		t.Error("presence should be sent when no previous send time is recorded")
-	}
-}
-
 func TestPresenceText(t *testing.T) {
 	details, state := presenceText(&SessionData{
 		ProjectName: "kadens",
@@ -1017,11 +924,489 @@ func TestPresenceText(t *testing.T) {
 		ModelName:   "Opus 5.5",
 		TotalTokens: 54112,
 		TotalCost:   1.27,
+		CostKnown:   true,
 	})
 	if details != "Working on: kadens (main)" {
 		t.Errorf("details = %q", details)
 	}
 	if state != "Opus 5.5 | 54.1K tokens | $1.2700" {
 		t.Errorf("state = %q", state)
+	}
+}
+
+// The Windows start script hands the log path to the daemon instead of
+// redirecting its output (see start.sh). A crash belongs there too: the Go
+// runtime writes a panic to the standard error handle, not to os.Stderr.
+func TestSetupLogSendsOutputAndPanicsToFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "discord-presence.log")
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "--log", path)
+	cmd.Env = append(os.Environ(), "CC_FAKE_DAEMON=crash")
+
+	console, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("the crashing daemon exited cleanly")
+	}
+
+	data, _ := os.ReadFile(path)
+	for _, want := range []string{"to stdout", "to stderr", "panic: fake daemon crashed"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("log file lacks %q\nlog: %q\nconsole: %q", want, data, console)
+		}
+	}
+}
+
+func TestSetupLogWithoutFlagKeepsOutput(t *testing.T) {
+	origOut := os.Stdout
+	if err := setupLog(nil); err != nil {
+		t.Fatalf("setupLog: %v", err)
+	}
+	if os.Stdout != origOut {
+		t.Error("setupLog without --log replaced os.Stdout")
+	}
+}
+
+// While Discord is away the client keeps the activity and sends it once it
+// reconnects, so the daemon must not retry (and log an error) every poll.
+func TestUpdatePresenceWhileDiscordIsAway(t *testing.T) {
+	origClient, origLast := discordClient, lastPresence
+	defer func() { discordClient, lastPresence = origClient, origLast }()
+	discordClient = discord.NewClient("test") // never connected
+	lastPresence = ""
+
+	updatePresence(&SessionData{ProjectName: "kadens", ModelName: "Opus 5.5", StartTime: time.Now()})
+
+	if lastPresence == "" {
+		t.Error("activity not recorded as handed over; every poll would resend it and log an error")
+	}
+}
+
+// Transcripts hold lines of several megabytes (large tool results). A
+// bufio.Scanner stops at its buffer limit and the rest of the file was
+// silently ignored, so the card showed an old model and token count.
+func TestParseJSONLSessionReadsPastLongLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	longLine := `{"type":"user","message":{"content":"` + strings.Repeat("x", 3<<20) + `"}}`
+	content := `{"type":"user","cwd":"/work/kadens"}` + "\n" +
+		`{"type":"assistant","message":{"model":"claude-haiku-4-5-20241022","usage":{"input_tokens":10}}}` + "\n" +
+		longLine + "\n" +
+		`{"type":"assistant","message":{"model":"claude-opus-4-5-20251101","usage":{"input_tokens":50000}}}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := parseJSONLSession(path, "")
+
+	if got.ModelName != "Opus 4.5" || got.TotalTokens != 50000 {
+		t.Errorf("model = %q, tokens = %d; want the message after the long line (Opus 4.5, 50000)", got.ModelName, got.TotalTokens)
+	}
+}
+
+func TestFormatModelName(t *testing.T) {
+	tests := []struct {
+		modelID string
+		want    string
+	}{
+		{"claude-opus-4-5-20251101", "Opus 4.5"},
+		{"claude-sonnet-4-20250514", "Sonnet 4"},
+		{"claude-haiku-4-5-20251001", "Haiku 4.5"},
+		{"claude-opus-5", "Opus 5"},
+		{"claude-opus-5-5", "Opus 5.5"},
+		{"claude-fable-5-1", "Fable 5.1"},
+		{"claude-sonnet-5-20260101", "Sonnet 5"},
+		{"claude-3-5-haiku-20241022", "Haiku 3.5"},
+		{"claude-3-opus-20240229", "Opus 3"},
+		{"us.anthropic.claude-sonnet-4-5-20250929-v1:0", "Sonnet 4.5"}, // Bedrock
+		{"claude-opus-4-5@20251101", "Opus 4.5"},                       // Vertex AI
+		{"<synthetic>", "Claude"},
+		{"some-unknown-model", "Claude"},
+		{"claude-opus-4-8[1m]", "Opus 4.8"},
+		{"claude-opus", "Opus"}, // tier only, no version
+		{"", "Claude"},
+	}
+	for _, tt := range tests {
+		if got := formatModelName(tt.modelID); got != tt.want {
+			t.Errorf("formatModelName(%q) = %q, want %q", tt.modelID, got, tt.want)
+		}
+	}
+}
+
+func writeTranscript(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Claude Code records API errors and interruptions as assistant messages
+// with model "<synthetic>" and zero usage.
+func TestParseJSONLSessionIgnoresSyntheticMessages(t *testing.T) {
+	path := writeTranscript(t,
+		`{"type":"user","cwd":"/work/kadens"}`,
+		`{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":5,"cache_read_input_tokens":40000,"output_tokens":10}}}`,
+		`{"type":"assistant","message":{"id":"msg_2","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}`,
+	)
+
+	got := parseJSONLSession(path, "")
+
+	if got.ModelName != "Opus 5.5" || got.TotalTokens != 40005 {
+		t.Errorf("model = %q, tokens = %d; want Opus 5.5 and 40005 from the last real response", got.ModelName, got.TotalTokens)
+	}
+}
+
+// Transcripts carry no cost, so it is estimated from the price table.
+func TestParseJSONLSessionEstimatesCost(t *testing.T) {
+	path := writeTranscript(t,
+		`{"type":"user","cwd":"/work/kadens"}`,
+		`{"type":"assistant","message":{"id":"msg_1","model":"us.anthropic.claude-sonnet-4-5-20250929-v1:0","usage":{"cache_read_input_tokens":1000000}}}`,
+	)
+
+	got := parseJSONLSession(path, "")
+
+	if _, state := presenceText(got); state != "Sonnet 4.5 | 1.0M tokens | $0.3000" {
+		t.Errorf("state = %q, want the estimated cache-read cost", state)
+	}
+}
+
+func TestPresenceTextWithoutCost(t *testing.T) {
+	_, state := presenceText(&SessionData{ModelName: "Claude", TotalTokens: 54112})
+	if state != "Claude | 54.1K tokens" {
+		t.Errorf("state = %q, want the cost left out", state)
+	}
+}
+
+// The hooks module and statusline report Claude Code's own cost figure.
+func TestReadPresenceFileCostIsKnown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "module.json")
+	os.WriteFile(path, []byte(`{"session_id":"s1","cwd":"/work/kadens","model":{"display_name":"Opus 5.5"},"cost":{"total_cost_usd":1.27}}`), 0644)
+
+	got := readPresenceFile(path)
+
+	if got == nil || !got.CostKnown || got.TotalCost != 1.27 {
+		t.Errorf("readPresenceFile = %+v, want TotalCost 1.27 marked known", got)
+	}
+}
+
+func TestSessionDataCarriesLastActivity(t *testing.T) {
+	hourAgo := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+	module := filepath.Join(t.TempDir(), "module.json")
+	os.WriteFile(module, []byte(`{"session_id":"s1","cwd":"/work/kadens"}`), 0644)
+	os.Chtimes(module, hourAgo, hourAgo)
+	if got := readPresenceFile(module); got == nil || !got.LastActivity.Equal(hourAgo) {
+		t.Errorf("readPresenceFile LastActivity = %v, want the file's mtime %v", got, hourAgo)
+	}
+
+	transcript := writeTranscript(t,
+		`{"type":"user","cwd":"/work/kadens"}`,
+		`{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1}}}`)
+	os.Chtimes(transcript, hourAgo, hourAgo)
+	if got := parseJSONLSession(transcript, ""); got == nil || !got.LastActivity.Equal(hourAgo) {
+		t.Errorf("parseJSONLSession LastActivity = %v, want the file's mtime %v", got, hourAgo)
+	}
+}
+
+// useSessionFiles points the daemon at empty session data in a temp dir and a
+// Discord client that isn't connected, restoring both afterwards.
+func useSessionFiles(t *testing.T) (module string) {
+	t.Helper()
+	origData, origModule, origProjects := dataFilePath, moduleFilePath, projectsDir
+	origClient, origLast, origNudge := discordClient, lastPresence, nudgeShown
+	origProcesses := claudeCodeProcesses
+	origClouds, origEnded := cloudSessionsSource, endedDir
+	origFile, origKey, origSince := fileSession, shownKey, shownSince
+	t.Cleanup(func() {
+		cloudSessionsSource, endedDir = origClouds, origEnded
+		fileSession, shownKey, shownSince = origFile, origKey, origSince
+		dataFilePath, moduleFilePath, projectsDir = origData, origModule, origProjects
+		discordClient, lastPresence, nudgeShown = origClient, origLast, origNudge
+		claudeCodeProcesses = origProcesses
+	})
+	claudeCodeProcesses = func() []int { return []int{4242} } // one session open
+	cloudSessionsSource = func() ([]cloudSession, error) { return nil, nil }
+	fileSession, shownKey, shownSince = fileSessionCache{}, "", time.Time{}
+	dir := t.TempDir()
+	endedDir = filepath.Join(dir, "ended")
+	dataFilePath = filepath.Join(dir, "discord-presence-data.json")
+	moduleFilePath = filepath.Join(dir, "discord-presence-module.json")
+	projectsDir = filepath.Join(dir, "projects")
+	discordClient = discord.NewClient("test")
+	nudgeShown = true
+	return moduleFilePath
+}
+
+func TestRefreshPresenceClearsCardWithoutSession(t *testing.T) {
+	useSessionFiles(t)
+	lastPresence = "Working on: kadens"
+
+	refreshPresence()
+
+	if lastPresence != "" {
+		t.Errorf("card not cleared with no session data (lastPresence %q)", lastPresence)
+	}
+}
+
+func TestRefreshPresenceShowsActiveSession(t *testing.T) {
+	module := useSessionFiles(t)
+	os.WriteFile(module, []byte(`{"session_id":"s1","cwd":"/work/kadens","model":{"display_name":"Opus 5.5"}}`), 0644)
+
+	refreshPresence()
+
+	if !strings.Contains(lastPresence, "kadens") {
+		t.Errorf("active session not shown (lastPresence %q)", lastPresence)
+	}
+}
+
+// A crashed session, or one whose terminal was closed without its SessionEnd
+// hook, must not keep the card.
+func TestRefreshPresenceClearsIdleSessionWhenClaudeCodeIsClosed(t *testing.T) {
+	module := useSessionFiles(t)
+	claudeCodeProcesses = func() []int { return nil }
+	os.WriteFile(module, []byte(`{"session_id":"s1","cwd":"/work/kadens","model":{"display_name":"Opus 5.5"}}`), 0644)
+	longAgo := time.Now().Add(-IdleTimeout - time.Minute)
+	os.Chtimes(module, longAgo, longAgo)
+	lastPresence = "Working on: kadens"
+
+	refreshPresence()
+
+	if lastPresence != "" {
+		t.Errorf("card kept for a session idle longer than IdleTimeout (lastPresence %q)", lastPresence)
+	}
+}
+
+func TestSessionIsIdle(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name     string
+		lastSeen time.Duration // before now
+		want     bool
+	}{
+		{"just active", time.Minute, false},
+		{"inside the timeout", IdleTimeout - time.Minute, false},
+		{"past the timeout", IdleTimeout + time.Minute, true},
+		{"a day ago", 24 * time.Hour, true},
+	}
+	for _, tt := range tests {
+		session := &SessionData{LastActivity: now.Add(-tt.lastSeen)}
+		if got := sessionIsIdle(session, now); got != tt.want {
+			t.Errorf("%s: sessionIsIdle = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestSessionIsIdleWithoutActivityTime(t *testing.T) {
+	if sessionIsIdle(&SessionData{}, time.Now()) {
+		t.Error("a session with no known activity time was hidden as idle")
+	}
+}
+
+// The elapsed timer showed how long the daemon had run, which is shared by
+// every session and survives none of them.
+func TestReadPresenceFileStartsTimerAtSessionStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "module.json")
+	os.WriteFile(path, []byte(`{"session_id":"s1","cwd":"/work/kadens","cost":{"total_duration_ms":7200000}}`), 0644)
+	written := time.Now().Add(-time.Minute).Truncate(time.Second)
+	os.Chtimes(path, written, written)
+
+	got := readPresenceFile(path)
+
+	if want := written.Add(-2 * time.Hour); got == nil || !got.StartTime.Equal(want) {
+		t.Errorf("StartTime = %v, want %v (written 2h into the session)", got.StartTime, want)
+	}
+}
+
+func transcriptLine(typ string, at time.Time) string {
+	return `{"type":"` + typ + `","cwd":"/work/kadens","timestamp":"` + at.UTC().Format(time.RFC3339Nano) + `",` +
+		`"message":{"id":"m` + at.Format("150405") + `","model":"claude-opus-5-5","usage":{"input_tokens":1}}}`
+}
+
+func TestParseJSONLSessionStartsTimerAtFirstMessage(t *testing.T) {
+	start := time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC)
+	path := writeTranscript(t,
+		transcriptLine("user", start),
+		transcriptLine("assistant", start.Add(5*time.Minute)),
+		transcriptLine("assistant", start.Add(5*time.Minute+IdleTimeout-time.Second))) // a gap just inside
+
+	if got := parseJSONLSession(path, ""); !got.StartTime.Equal(start) {
+		t.Errorf("StartTime = %v, want the first message at %v", got.StartTime, start)
+	}
+}
+
+// A session resumed after a break (the next morning, after lunch) starts a
+// new stretch of work rather than showing "20:00:00 elapsed".
+func TestParseJSONLSessionRestartsTimerAfterIdleGap(t *testing.T) {
+	start := time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC)
+	resumed := start.Add(IdleTimeout + time.Hour)
+	path := writeTranscript(t,
+		transcriptLine("user", start),
+		transcriptLine("assistant", start.Add(5*time.Minute)),
+		transcriptLine("user", resumed),
+		transcriptLine("assistant", resumed.Add(2*time.Minute)))
+
+	if got := parseJSONLSession(path, ""); !got.StartTime.Equal(resumed) {
+		t.Errorf("StartTime = %v, want the resumed stretch at %v", got.StartTime, resumed)
+	}
+}
+
+// stop.sh records ended sessions; their transcripts are the freshest right
+// after they close, but the card should move on to a session still running.
+func TestFindMostRecentJSONLSkipsEndedSessions(t *testing.T) {
+	origProjects, origEnded := projectsDir, endedDir
+	defer func() { projectsDir, endedDir = origProjects, origEnded }()
+	dir := t.TempDir()
+	projectsDir, endedDir = filepath.Join(dir, "projects"), filepath.Join(dir, "ended")
+	os.MkdirAll(filepath.Join(projectsDir, "C--work-kadens"), 0755)
+	os.MkdirAll(endedDir, 0755)
+
+	write := func(path string, age time.Duration) {
+		os.WriteFile(path, []byte("{}\n"), 0644)
+		at := time.Now().Add(-age)
+		os.Chtimes(path, at, at)
+	}
+	running := filepath.Join(projectsDir, "C--work-kadens", "running.jsonl")
+	closed := filepath.Join(projectsDir, "C--work-kadens", "closed.jsonl")
+	write(running, 5*time.Minute)
+	write(closed, time.Minute)
+	write(filepath.Join(endedDir, "closed"), 0)
+
+	if got, _, _ := findMostRecentJSONL(); got != running {
+		t.Errorf("picked %s, want the session still running", filepath.Base(got))
+	}
+
+	// Resumed after it ended: its transcript changes again
+	write(closed, -time.Minute)
+	if got, _, _ := findMostRecentJSONL(); got != closed {
+		t.Errorf("picked %s, want the resumed session", filepath.Base(got))
+	}
+}
+
+// While Claude Code is open in some terminal, an idle session shows as idle,
+// as editor integrations do, rather than disappearing.
+func TestRefreshPresenceShowsIdleSessionWhileClaudeCodeIsOpen(t *testing.T) {
+	module := useSessionFiles(t)
+	os.WriteFile(module, []byte(`{"session_id":"s1","cwd":"/work/kadens","model":{"display_name":"Opus 5.5"}}`), 0644)
+	longAgo := time.Now().Add(-IdleTimeout - time.Minute)
+	os.Chtimes(module, longAgo, longAgo)
+
+	refreshPresence()
+
+	if !strings.HasPrefix(lastPresence, "Idling in: kadens") {
+		t.Errorf("idle session with Claude Code open shown as %q, want it idling", lastPresence)
+	}
+}
+
+func TestPresenceTextIdle(t *testing.T) {
+	details, _ := presenceText(&SessionData{ProjectName: "kadens", GitBranch: "main", Idle: true})
+	if details != "Idling in: kadens (main)" {
+		t.Errorf("details = %q", details)
+	}
+}
+
+// The daemon outlives a terminal closed without its SessionEnd hook (window
+// closed, crash); it stops once Claude Code is gone everywhere.
+func TestClaudeCodeGone(t *testing.T) {
+	orig := claudeCodeProcesses
+	origSeen, origLastSeen := sawClaudeCode, lastSawClaudeCode
+	defer func() { claudeCodeProcesses, sawClaudeCode, lastSawClaudeCode = orig, origSeen, origLastSeen }()
+	sawClaudeCode, lastSawClaudeCode = false, time.Time{}
+	origDesktop := desktopAppRunningFn
+	defer func() { desktopAppRunningFn = origDesktop }()
+	desktopAppRunningFn = func() bool { return false }
+	var running []int
+	claudeCodeProcesses = func() []int { return running }
+	now := time.Now()
+
+	if claudeCodeGone(now.Add(time.Hour)) {
+		t.Error("gone although no Claude Code process was ever found: on such a system the hooks stop the daemon")
+	}
+	running = []int{4242}
+	if claudeCodeGone(now) {
+		t.Error("gone while Claude Code runs")
+	}
+	running = nil
+	if claudeCodeGone(now.Add(ExitGrace - time.Second)) {
+		t.Error("gone before ExitGrace passed")
+	}
+	if !claudeCodeGone(now.Add(ExitGrace + time.Second)) {
+		t.Error("not gone after Claude Code closed everywhere for longer than ExitGrace")
+	}
+}
+
+// The daemon is started in the project's directory. Staying there kept the
+// project's volume busy, so an external drive couldn't be ejected while the
+// daemon ran (ExitGrace after quitting Claude Code, or for other sessions).
+func TestLeaveStartDirectory(t *testing.T) {
+	origDir, origClaudeDir := mustGetwd(t), claudeDir
+	t.Cleanup(func() { os.Chdir(origDir); claudeDir = origClaudeDir })
+	claudeDir = t.TempDir()
+	project := t.TempDir()
+	os.Chdir(project)
+
+	leaveStartDirectory()
+
+	got, want := mustGetwd(t), claudeDir
+	if g, err := filepath.EvalSymlinks(got); err == nil {
+		got = g
+	}
+	if w, err := filepath.EvalSymlinks(want); err == nil {
+		want = w
+	}
+	if got != want {
+		t.Errorf("working directory = %s, want %s", got, want)
+	}
+}
+
+func mustGetwd(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A cloud session runs no local claude process; it must keep the daemon alive.
+func TestClaudeCodeGoneWaitsForCloudSession(t *testing.T) {
+	origProcesses, origDesktop, origClouds := claudeCodeProcesses, desktopAppRunningFn, cloudSessionsSource
+	origSeen, origLastSeen := sawClaudeCode, lastSawClaudeCode
+	defer func() {
+		claudeCodeProcesses, desktopAppRunningFn, cloudSessionsSource = origProcesses, origDesktop, origClouds
+		sawClaudeCode, lastSawClaudeCode = origSeen, origLastSeen
+	}()
+	claudeCodeProcesses = func() []int { return nil }
+	desktopAppRunningFn = func() bool { return true }
+	sessions := []cloudSession{{ID: "session_01a", LastActive: time.Now()}}
+	cloudSessionsSource = func() ([]cloudSession, error) { return sessions, nil }
+	sawClaudeCode, lastSawClaudeCode = false, time.Time{}
+	now := time.Now()
+
+	if claudeCodeGone(now) || claudeCodeGone(now.Add(time.Minute)) {
+		t.Error("gone while a cloud session is active")
+	}
+	sessions = nil
+	if claudeCodeGone(now.Add(time.Minute + ExitGrace - time.Second)) {
+		t.Error("gone before ExitGrace passed after the cloud session ended")
+	}
+	if !claudeCodeGone(now.Add(time.Minute + ExitGrace + time.Second)) {
+		t.Error("not gone after the cloud session ended")
+	}
+}
+
+// A closed session must not stay on the card just because it was held there.
+func TestFileStickinessReleasesEndedSession(t *testing.T) {
+	useSessionFiles(t)
+	write := func(project string) {
+		os.WriteFile(moduleFilePath, []byte(`{"session_id":"s-`+project+`","cwd":"/work/`+project+`"}`), 0644)
+	}
+	write("closed")
+	readSessionData()
+	os.MkdirAll(endedDir, 0755)
+	os.WriteFile(filepath.Join(endedDir, "s-closed"), nil, 0644)
+	write("open")
+
+	if got := readSessionData(); got == nil || got.ProjectName != "open" {
+		t.Errorf("readSessionData() = %+v, want the session still open", got)
 	}
 }

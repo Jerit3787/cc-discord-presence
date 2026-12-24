@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Merged upstream `v1.0.8`** (`tsanva/cc-discord-presence`, its 1.0.7 and
+  1.0.8 releases; those numbers are unrelated to this fork's 1.0.7 and 1.0.8).
+- The daemon now exits 30 seconds after the last Claude Code process is gone
+  and no cloud session is active, replacing the session-registry check. This
+  applies to manually started daemons too.
+- Windows sessions are tracked with one marker per session id instead of a
+  refcount. `start.ps1` and `stop.ps1` are manual start/stop scripts only.
+- Unlike upstream, the JSONL fallback still shows an estimated cost.
+
+### Fixed
+- A session without activity for 15 minutes shows as "Idling in" while Claude
+  Code is open, and is cleared otherwise. Closed sessions are no longer picked
+  up again from their transcripts.
+- The elapsed timer counts from the start of the session, or of the current
+  stretch of work.
+- `<synthetic>` notices no longer replace the model and token count, and
+  Bedrock and Vertex AI model IDs are named and priced correctly.
+- On Windows the daemon writes its own log, including panics.
+- The daemon no longer keeps the project's volume busy.
+- `stop.sh` keeps the daemon while another Claude Code session runs, and its
+  fallback only stops daemon binaries.
+
 ## [1.0.10] - 2026-11-02
 
 ### Fixed
@@ -209,7 +232,9 @@ Reliability fork ([Jerit3787/cc-discord-presence](https://github.com/Jerit3787/c
 - Automatic binary download on first run
 - GitHub Actions workflow for automated releases
 
-[Unreleased]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.6...HEAD
+[Unreleased]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.8...HEAD
+[1.0.8]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.7...v1.0.8
+[1.0.7]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/tsanva/cc-discord-presence/compare/v1.0.3...v1.0.4

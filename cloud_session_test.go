@@ -433,7 +433,7 @@ func TestCloudSessionData(t *testing.T) {
 }
 
 func TestFormatPresenceState(t *testing.T) {
-	local := &SessionData{ModelName: "Sonnet 5", TotalTokens: 1_500_000, TotalCost: 0.1234}
+	local := &SessionData{ModelName: "Sonnet 5", TotalTokens: 1_500_000, TotalCost: 0.1234, CostKnown: true}
 	if got := formatPresenceState(local); got != "Sonnet 5 | 1.5M tokens | $0.1234" {
 		t.Errorf("local state = %q", got)
 	}
