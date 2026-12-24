@@ -49,6 +49,8 @@ cc-discord-presence/
 
 ### Session Data Sources (Priority Order)
 
+A hooks-module or statusline file is skipped while a session transcript (not a subagent's) has been written more than `IdleTimeout` after it.
+
 1. **Cloud Sessions** (Claude desktop app Local Storage)
    - Checked first because cloud sessions leave no local transcript
    - Only used while the Claude desktop app process is running

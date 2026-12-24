@@ -12,7 +12,7 @@ LOG_FILE="$CLAUDE_DIR/discord-presence.log"
 SESSIONS_DIR="$CLAUDE_DIR/discord-presence-sessions"
 REFCOUNT_FILE="$CLAUDE_DIR/discord-presence.refcount" # replaced by SESSIONS_DIR on Windows
 REPO="Jerit3787/cc-discord-presence"
-VERSION="v1.0.11"
+VERSION="v1.0.12"
 STALE_MINUTES=720
 
 # Hook input: JSON from Claude Code on stdin; none when run by hand

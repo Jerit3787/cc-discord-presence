@@ -1429,3 +1429,64 @@ func TestReadSessionDataPrefersModuleOnEqualTimestamps(t *testing.T) {
 		t.Errorf("readSessionData() = %+v, want from-module", got)
 	}
 }
+
+// writeAged writes a file last modified the given time ago.
+func writeAged(t *testing.T, path, content string, age time.Duration) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-age)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A statusline or module file stays behind when its session is closed without
+// SessionEnd, or is left open, while another session without one carries on.
+func TestReadSessionDataAndOutdatedFiles(t *testing.T) {
+	const day = 24 * time.Hour
+	usable := `{"type":"assistant","cwd":"/work/from-transcript","message":{"id":"msg_1","model":"claude-opus-5-6","usage":{"input_tokens":5}}}`
+	tests := []struct {
+		name          string
+		fileAge       time.Duration
+		transcript    string // "" means no transcript
+		transcriptAge time.Duration
+		want          string
+		subagent      bool // the transcript is a subagent's
+	}{
+		{"transcript far newer than the file", 2 * day, usable, time.Second, "from-transcript", false},
+		{"idle transcript still newer than the file", 2 * day, usable, day, "from-transcript", false},
+		{"file a little behind its transcript", IdleTimeout, usable, time.Second, "from-file", false},
+		{"file newer than the transcript", day, usable, 2 * day, "from-file", false},
+		{"newer transcript without a response yet", 2 * day, `{"type":"user","cwd":"/work/new"}`, time.Second, "from-file", false},
+		{"no transcript", 2 * day, "", 0, "from-file", false},
+		{"only a subagent transcript is newer", 2 * day, usable, time.Second, "from-file", true},
+	}
+	for _, source := range []string{"module", "statusline"} {
+		for _, tt := range tests {
+			t.Run(source+"/"+tt.name, func(t *testing.T) {
+				module := useSessionFiles(t)
+				path := module
+				if source == "statusline" {
+					path = dataFilePath
+				}
+				writeAged(t, path, `{"session_id":"s1","cwd":"/work/from-file"}`, tt.fileAge)
+				if tt.transcript != "" {
+					name := "s2.jsonl"
+					if tt.subagent {
+						name = filepath.Join("s1", "subagents", "agent-1.jsonl")
+					}
+					writeAged(t, filepath.Join(projectsDir, "-work-app", name), tt.transcript+"\n", tt.transcriptAge)
+				}
+
+				if got := readSessionData(); got == nil || got.ProjectName != tt.want {
+					t.Errorf("readSessionData() = %+v, want %s", got, tt.want)
+				}
+			})
+		}
+	}
+}

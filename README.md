@@ -74,7 +74,7 @@ go build -o cc-discord-presence .
 
 ## How It Works
 
-The app reads session data from four sources. Cloud sessions are checked first; otherwise it uses the hooks module, then the statusline file, then JSONL:
+The app reads session data from four sources. Cloud sessions are checked first; otherwise it uses the hooks module, then the statusline file, then JSONL. A hooks module or statusline file is skipped once a session's JSONL file is 15 minutes ahead of it:
 
 ### 1. Hooks Module (Zero Config, Most Accurate)
 

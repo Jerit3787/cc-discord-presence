@@ -892,31 +892,51 @@ func readSessionData() *SessionData {
 		}
 	}
 	if candidate != nil {
+		// A file that trails a session's transcript by this much was left
+		// behind, by a session since closed or idle.
+		if time.Since(candidate.LastActivity) > IdleTimeout {
+			outdated := candidate.LastActivity.Add(IdleTimeout)
+			newer := readTranscriptSession(func(f jsonlSession) bool {
+				// A subagent's transcript, in a folder of its own, is not a session
+				return f.modTime.After(outdated) && filepath.Dir(filepath.Dir(f.path)) == projectsDir
+			})
+			if newer != nil {
+				return newer
+			}
+		}
 		data, chosenSource := applyFileStickiness(candidate, source)
 		setSource(chosenSource)
 		return data
 	}
 
-	// Fall back to JSONL parsing. Try candidates newest-first until one has
-	// usable data; a freshly created/aborted transcript can otherwise hide a
-	// valid session.
+	// Fall back to JSONL parsing
+	return readTranscriptSession(func(jsonlSession) bool { return true })
+}
+
+// readTranscriptSession returns the session of the first wanted transcript, in
+// display order, that has usable data: a freshly created or aborted transcript
+// must not hide a valid session.
+func readTranscriptSession(wanted func(jsonlSession) bool) *SessionData {
 	files, err := orderedJSONLSessions()
 	if err != nil {
 		return nil
 	}
 
-	setSource(sourceJSONL)
-	if !nudgeShown {
-		nudgeShown = true
-		fmt.Println("\n💡 Tip: For accurate token/cost data, update Claude Code (the plugin's hooks module")
-		fmt.Println("   needs a recent version) or configure the statusline wrapper.")
-		fmt.Println("   See: https://github.com/Jerit3787/cc-discord-presence#statusline-setup")
-	}
-
 	for _, file := range files {
+		if !wanted(file) {
+			continue
+		}
 		session := parseJSONLSession(file.path, file.projectPath)
 		if session == nil {
 			continue
+		}
+
+		setSource(sourceJSONL)
+		if !nudgeShown {
+			nudgeShown = true
+			fmt.Println("\n💡 Tip: For accurate token/cost data, update Claude Code (the plugin's hooks module")
+			fmt.Println("   needs a recent version) or configure the statusline wrapper.")
+			fmt.Println("   See: https://github.com/Jerit3787/cc-discord-presence#statusline-setup")
 		}
 
 		// Record which session now holds the presence; use the takeover time
@@ -930,8 +950,6 @@ func readSessionData() *SessionData {
 	return nil
 }
 
-// formatPresenceState builds the model | usage | cost line. Cloud sessions
-// have no local token count, so they show a "cloud" marker instead.
 func formatPresenceState(session *SessionData) string {
 	if session.IsCloud {
 		if session.TotalCost > 0 {
