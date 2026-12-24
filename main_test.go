@@ -27,7 +27,7 @@ func TestCalculateCost(t *testing.T) {
 			modelID:      "claude-opus-4-5-20251101",
 			inputTokens:  1_000_000,
 			outputTokens: 100_000,
-			wantCost:     15.0 + 7.5, // $15/M input + $75/M * 0.1 output
+			wantCost:     5.0 + 2.5, // $5/M input + $25/M * 0.1 output
 		},
 		{
 			name:          "Cache tokens priced off input rate",
@@ -96,7 +96,12 @@ func TestCalculateCost(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := calculateCost(tt.modelID, tt.inputTokens, tt.outputTokens, tt.cacheRead, tt.cacheCreation)
+			got := calculateCost(tt.modelID, Usage{
+				InputTokens:              tt.inputTokens,
+				OutputTokens:             tt.outputTokens,
+				CacheReadInputTokens:     tt.cacheRead,
+				CacheCreationInputTokens: tt.cacheCreation,
+			})
 			// Use approximate comparison for floating point
 			if diff := got - tt.wantCost; diff > 0.0001 || diff < -0.0001 {
 				t.Errorf("calculateCost(%q, %d, %d, %d, %d) = %v, want %v", tt.modelID, tt.inputTokens, tt.outputTokens, tt.cacheRead, tt.cacheCreation, got, tt.wantCost)
@@ -386,10 +391,10 @@ func TestParseJSONLSessionCostPerModel(t *testing.T) {
 	if got == nil {
 		t.Fatal("parseJSONLSession() = nil")
 	}
-	// $1/M for Haiku 4.5 plus $15/M for Opus 4.5. Pricing everything at the
-	// last model would report $30.
-	if diff := got.TotalCost - 16.0; diff > 0.0001 || diff < -0.0001 {
-		t.Errorf("TotalCost = %v, want 16.0", got.TotalCost)
+	// $1/M for Haiku 4.5 plus $5/M for Opus 4.5. Pricing everything at the
+	// last model would report $10.
+	if diff := got.TotalCost - 6.0; diff > 0.0001 || diff < -0.0001 {
+		t.Errorf("TotalCost = %v, want 6.0", got.TotalCost)
 	}
 }
 

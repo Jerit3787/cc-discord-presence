@@ -45,34 +45,54 @@ const (
 	ExitGrace = 30 * time.Second
 )
 
-// modelPricing is first-party Claude API list pricing in USD per million tokens
-// (input, output). Keys are normalized model IDs: any trailing -YYYYMMDD
-// snapshot date is stripped before lookup, so "claude-sonnet-4-5-20241022" and
+// price is a model's list price in USD per million tokens. Cache writes cost a
+// fixed multiple of the input price (see calculateCost); what a cache read
+// costs differs by model.
+type price struct{ Input, Output, CacheRead float64 }
+
+// modelPricing is first-party Claude API list pricing. Keys are normalized
+// model IDs (normalizeModelID), so "claude-sonnet-4-5-20241022" and
 // "claude-sonnet-4-5" share an entry. Unknown IDs fall back to defaultPricing.
-// Source: https://docs.anthropic.com/en/docs/about-claude/pricing
-var modelPricing = map[string]struct{ Input, Output float64 }{
-	// Current generation
-	"claude-opus-5":     {5.0, 25.0},
-	"claude-sonnet-5":   {2.0, 10.0},
-	"claude-haiku-4-5":  {1.0, 5.0},
-	"claude-fable-5":    {10.0, 50.0},
-	"claude-fable-5-1":  {10.0, 50.0},
-	"claude-opus-4-8":   {5.0, 25.0},
-	"claude-opus-4-7":   {5.0, 25.0},
-	"claude-opus-4-6":   {5.0, 25.0},
-	"claude-sonnet-4-6": {3.0, 15.0},
-	// Previous generation
-	"claude-opus-4-5":   {15.0, 75.0},
-	"claude-opus-4-1":   {15.0, 75.0},
-	"claude-opus-4":     {15.0, 75.0},
-	"claude-sonnet-4-5": {3.0, 15.0},
-	"claude-sonnet-4":   {3.0, 15.0},
-	"claude-haiku-3-5":  {0.8, 4.0},
+// Source: https://platform.claude.com/docs/en/about-claude/pricing
+var modelPricing = map[string]price{
+	"claude-fable-5-2":  {8.0, 40.0, 0.20},
+	"claude-mythos-5-2": {8.0, 40.0, 0.20},
+	"claude-fable-5-1":  {10.0, 50.0, 0.25},
+	"claude-mythos-5-1": {10.0, 50.0, 0.25},
+	"claude-fable-5":    {10.0, 50.0, 1.00},
+	"claude-mythos-5":   {10.0, 50.0, 1.00},
+	"claude-opus-5-6":   {4.0, 20.0, 0.20},
+	"claude-opus-5-5":   {4.0, 20.0, 0.20},
+	"claude-opus-5":     {5.0, 25.0, 0.50},
+	"claude-opus-4-8":   {5.0, 25.0, 0.50},
+	"claude-opus-4-7":   {5.0, 25.0, 0.50},
+	"claude-opus-4-6":   {5.0, 25.0, 0.50},
+	"claude-opus-4-5":   {5.0, 25.0, 0.50},
+	"claude-opus-4-1":   {15.0, 75.0, 1.50},
+	"claude-opus-4":     {15.0, 75.0, 1.50},
+	"claude-sonnet-5-6": {2.0, 10.0, 0.10},
+	"claude-sonnet-5-5": {2.0, 10.0, 0.10},
+	"claude-sonnet-5":   {2.0, 10.0, 0.20},
+	"claude-sonnet-4-6": {3.0, 15.0, 0.30},
+	"claude-sonnet-4-5": {3.0, 15.0, 0.30},
+	"claude-sonnet-4":   {3.0, 15.0, 0.30},
+	"claude-haiku-5-5":  {0.10, 0.50, 0.01}, // see longPromptPricing
+	"claude-haiku-4-5":  {1.0, 5.0, 0.10},
+	"claude-haiku-3-5":  {0.8, 4.0, 0.08},
 }
 
-// defaultPricing is used when a model ID matches no known entry. Sonnet-tier
-// rates are the least-surprising middle ground for an unrecognized model.
-var defaultPricing = struct{ Input, Output float64 }{3.0, 15.0}
+// longPromptPricing replaces a model's price for a request whose prompt,
+// cached tokens included, is longer than over.
+var longPromptPricing = map[string]struct {
+	over int64
+	price
+}{
+	"claude-haiku-5-5": {100_000, price{0.50, 2.50, 0.05}},
+}
+
+// defaultPricing is used when a model ID matches no known entry. Sonnet 4.6
+// rates are a middle ground for an unrecognized model.
+var defaultPricing = price{3.0, 15.0, 0.30}
 
 // modelIDQualifierPattern matches a trailing context qualifier, e.g. "[1m]".
 var modelIDQualifierPattern = regexp.MustCompile(`\[[^\]]*\]$`)
@@ -190,6 +210,10 @@ type Usage struct {
 	OutputTokens             int64 `json:"output_tokens"`
 	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	// CacheCreation splits the cache writes by how long they are kept
+	CacheCreation struct {
+		Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
 }
 
 // JSONLMessage represents a message entry in JSONL files
@@ -198,6 +222,7 @@ type JSONLMessage struct {
 	Timestamp string `json:"timestamp"`
 	Cwd       string `json:"cwd"`
 	Message   struct {
+		ID    string `json:"id"`
 		Model string `json:"model"`
 		Usage Usage  `json:"usage"`
 	} `json:"message"`
@@ -635,12 +660,9 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		return nil
 	}
 
-	type modelUsage struct {
-		input, output, cacheRead, cacheCreation int64
-	}
-
 	var (
-		usageByModel  = make(map[string]*modelUsage)
+		totalCost     float64                    // of responses without an ID
+		costByID      = make(map[string]float64) // of the others
 		contextTokens int64
 		lastModel     string
 		projectPath   string
@@ -678,15 +700,13 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 				if msg.Type == "assistant" && msg.Message.Model != "" && !strings.HasPrefix(msg.Message.Model, "<") {
 					lastModel = msg.Message.Model
 					usage := msg.Message.Usage
-					modelUse := usageByModel[lastModel]
-					if modelUse == nil {
-						modelUse = &modelUsage{}
-						usageByModel[lastModel] = modelUse
+					// Each content block of a response has its own line,
+					// repeating the response's usage: count it once.
+					if cost := calculateCost(lastModel, usage); msg.Message.ID == "" {
+						totalCost += cost
+					} else {
+						costByID[msg.Message.ID] = cost
 					}
-					modelUse.input += usage.InputTokens
-					modelUse.output += usage.OutputTokens
-					modelUse.cacheRead += usage.CacheReadInputTokens
-					modelUse.cacheCreation += usage.CacheCreationInputTokens
 					// Context size: the latest request's input, cached tokens included.
 					contextTokens = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
 				}
@@ -702,15 +722,14 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 		return nil
 	}
 
-	totalCost := 0.0
-	for model, usage := range usageByModel {
-		totalCost += calculateCost(model, usage.input, usage.output, usage.cacheRead, usage.cacheCreation)
+	for _, cost := range costByID {
+		totalCost += cost
 	}
 	modelName := formatModelName(lastModel)
 
 	// Displayed token count is the context size (the last request's input,
 	// cached tokens included), matching the hooks module and statusline sources.
-	// Cost keeps using the cumulative totals above, including cache pricing.
+	// Cost covers every response above, including cache pricing.
 	displayTokens := contextTokens
 
 	projectName := filepath.Base(projectPath)
@@ -734,28 +753,37 @@ func parseJSONLSession(jsonlPath, _ string) *SessionData {
 	}
 }
 
-// Cache pricing multipliers relative to base input price (Anthropic pricing):
-// reads are billed at 0.1x, 5-minute cache writes at 1.25x.
+// Cache write prices relative to the model's input price.
 const (
-	cacheReadMultiplier     = 0.1
-	cacheCreationMultiplier = 1.25
+	cacheWrite5mMultiplier = 1.25
+	cacheWrite1hMultiplier = 2.0
 )
 
-// calculateCost estimates session cost from token usage and model pricing.
-// Cache reads and cache-creation tokens are priced relative to the input rate.
-func calculateCost(modelID string, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int64) float64 {
-	pricing, ok := modelPricing[normalizeModelID(modelID)]
+// calculateCost estimates what one response cost from its usage and the list
+// price of its model.
+func calculateCost(modelID string, usage Usage) float64 {
+	model := normalizeModelID(modelID)
+	pricing, ok := modelPricing[model]
 	if !ok {
 		pricing = defaultPricing
 	}
+	prompt := usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
+	if long, ok := longPromptPricing[model]; ok && prompt > long.over {
+		pricing = long.price
+	}
+
+	// Writes not marked as 1-hour are 5-minute ones
+	write1h := usage.CacheCreation.Ephemeral1hInputTokens
+	write5m := usage.CacheCreationInputTokens - write1h
 
 	const perMillion = 1_000_000.0
-	cost := float64(inputTokens) / perMillion * pricing.Input
-	cost += float64(outputTokens) / perMillion * pricing.Output
-	cost += float64(cacheReadTokens) / perMillion * pricing.Input * cacheReadMultiplier
-	cost += float64(cacheCreationTokens) / perMillion * pricing.Input * cacheCreationMultiplier
+	cost := float64(usage.InputTokens) * pricing.Input
+	cost += float64(usage.OutputTokens) * pricing.Output
+	cost += float64(usage.CacheReadInputTokens) * pricing.CacheRead
+	cost += float64(write5m) * pricing.Input * cacheWrite5mMultiplier
+	cost += float64(write1h) * pricing.Input * cacheWrite1hMultiplier
 
-	return cost
+	return cost / perMillion
 }
 
 // formatModelName converts a model ID to a display name, e.g.

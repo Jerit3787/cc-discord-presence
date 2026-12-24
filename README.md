@@ -195,25 +195,33 @@ GOOS=windows GOARCH=amd64 go build -o bin/cc-discord-presence-windows-amd64.exe 
 ## Token Pricing
 
 Cost from the JSONL fallback is an **estimate**. It uses first-party Claude API
-list pricing ([source](https://docs.anthropic.com/en/docs/about-claude/pricing)),
+list pricing ([source](https://platform.claude.com/docs/en/about-claude/pricing)),
 per 1M tokens:
 
-| Model | Input | Output |
-|-------|-------|--------|
-| Opus 5 / 4.8 / 4.7 / 4.6 | $5.00 | $25.00 |
-| Opus 4.5 / 4.1 / 4 | $15.00 | $75.00 |
-| Sonnet 5 | $2.00 | $10.00 |
-| Sonnet 4.6 / 4.5 / 4 | $3.00 | $15.00 |
-| Haiku 4.5 | $1.00 | $5.00 |
-| Fable 5 / 5.1 | $10.00 | $50.00 |
-| _unrecognized_ | $3.00 | $15.00 |
+| Model | Input | Output | Cache read |
+|-------|-------|--------|------------|
+| Fable / Mythos 5.2 | $8.00 | $40.00 | $0.20 |
+| Fable / Mythos 5.1 | $10.00 | $50.00 | $0.25 |
+| Fable / Mythos 5 | $10.00 | $50.00 | $1.00 |
+| Opus 5.6 / 5.5 | $4.00 | $20.00 | $0.20 |
+| Opus 5 / 4.8 / 4.7 / 4.6 / 4.5 | $5.00 | $25.00 | $0.50 |
+| Opus 4.1 / 4 | $15.00 | $75.00 | $1.50 |
+| Sonnet 5.6 / 5.5 | $2.00 | $10.00 | $0.10 |
+| Sonnet 5 | $2.00 | $10.00 | $0.20 |
+| Sonnet 4.6 / 4.5 / 4 | $3.00 | $15.00 | $0.30 |
+| Haiku 5.5, prompts up to 100K | $0.10 | $0.50 | $0.01 |
+| Haiku 5.5, prompts over 100K | $0.50 | $2.50 | $0.05 |
+| Haiku 4.5 | $1.00 | $5.00 | $0.10 |
+| Haiku 3.5 | $0.80 | $4.00 | $0.08 |
+| _unrecognized_ | $3.00 | $15.00 | $0.30 |
 
-Cache-read tokens are estimated at 0.1× the input rate and cache-writes at 1.25×
-(the 5-minute rate; 1-hour cache writes actually cost 2×, which the transcript
-doesn't distinguish). Cache tokens count toward the cost estimate. The displayed
-token number is the context size (the last request's input, cached tokens
-included). For exact figures, use the hooks module or statusline integration —
-they report Claude Code's own `total_cost_usd`.
+Cache writes cost 1.25× the input rate when kept 5 minutes and 2× when kept an
+hour. Each response is counted once, however many transcript lines it spans. The
+estimate leaves out fast mode and US-only inference surcharges, web search fees
+and subagents' own transcripts. The displayed token number is the context size
+(the last request's input, cached tokens included). For exact figures, use the
+hooks module or statusline integration — they report Claude Code's own
+`total_cost_usd`.
 
 ## Advanced: Custom Discord App
 

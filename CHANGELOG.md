@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The daemon no longer keeps the project's volume busy.
 - `stop.sh` keeps the daemon while another Claude Code session runs, and its
   fallback only stops daemon binaries.
+- The estimated cost counted each response once per transcript line (about one
+  line per content block), inflating it severalfold.
+- Added prices for Opus 5.6 and 5.5, Sonnet 5.6 and 5.5, Haiku 5.5 (including
+  its higher rate for long prompts), Fable 5.2 and Mythos; corrected Opus 4.5
+  and the cache-read price of newer models; 1-hour cache writes are now charged
+  at 2× input.
 
 ## [1.0.10] - 2026-11-02
 
